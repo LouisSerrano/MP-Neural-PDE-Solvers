@@ -15,18 +15,21 @@ from equations.PDEs import PDE, CE, WE
 from temporal.solvers import *
 
 
-def check_files(pde: dict, modes: dict, experiment: str) -> None:
+def check_files(pde: dict, modes: dict, experiment: str, batch_size: int = None) -> None:
     """
     Check if data files exist and replace them if wanted.
     Args:
         pde (dict): dictionary of PDEs at different resolutions
         modes (dict): mode ([train, valid, test]), replace, num_samples, training suffix
         experiment (str): experiment string
+        batch_size (int): batch size for filename generation
     Returns:
             None
     """
     for mode, replace, num_samples in modes:
-        save_name = "data/" + "_".join([str(pde[list(pde.keys())[0]]), mode]) + "_" + experiment
+        save_name = "data/" + "_".join([experiment, mode])
+        if mode == "train" and batch_size is not None:
+            save_name = save_name + "_envsize" + str(batch_size)
         if (replace == True):
             if os.path.exists(f'{save_name}.h5'):
                 os.remove(f'{save_name}.h5')
@@ -144,7 +147,9 @@ def generate_data_wave_equation(experiment: str,
 
     sys.stdout.flush()
 
-    save_name = "data/" + "_".join([str(pde[list(pde.keys())[0]]), mode]) + "_" + experiment
+    save_name = "data/" + "_".join([experiment, mode])
+    if mode == "train":
+        save_name = save_name + "_envsize" + str(batch_size)
     h5f = h5py.File("".join([save_name, '.h5']), 'a')
     dataset = h5f.create_group(mode)
 
@@ -284,42 +289,59 @@ def generate_data_combined_equation(experiment: str,
     print(f'Batch size: {batch_size}')
     print(f'Number of batches: {num_batches}')
 
-    save_name = "data/" + "_".join([str(pde[list(pde.keys())[0]]), mode]) + "_" + experiment
+    save_name = "data/" + "_".join([experiment, mode])
+    if mode == "train":
+        save_name = save_name + "_envsize" + str(batch_size)
     h5f = h5py.File("".join([save_name, '.h5']), 'a')
     dataset = h5f.create_group(mode)
+    
+    # Store experiment metadata
+    dataset.attrs['experiment_type'] = experiment
+    dataset.attrs['alpha_range'] = alpha
+    dataset.attrs['beta_range'] = beta  
+    dataset.attrs['gamma_range'] = gamma
+    dataset.attrs['physics_components'] = [
+        'advection' if alpha[1] > 0 else '',
+        'diffusion' if beta[1] > 0 else '', 
+        'dispersion' if gamma[1] > 0 else ''
+    ]
+    dataset.attrs['generation_timestamp'] = str(datetime.now())
 
-    t = {}
-    x = {}
-    h5f_u = {}
-    h5f_alpha = {}
-    h5f_beta = {}
-    h5f_gamma = {}
+    # Single PDE instance (LPSDA format)
+    key = list(pde.keys())[0]
+    pde_obj = pde[key]
+    
+    # Create coordinate arrays
+    t = torch.linspace(pde_obj.tmin, pde_obj.tmax, pde_obj.grid_size[0]).to(device)
+    x = torch.linspace(0, pde_obj.L, pde_obj.grid_size[1]).to(device)
+    
+    # Create datasets (LPSDA structure)
+    h5f_u = dataset.create_dataset(key, (num_samples, pde_obj.grid_size[0], pde_obj.grid_size[1]), dtype=float)
+    
+    # Add coordinate datasets to match LPSDA
+    h5f_x = dataset.create_dataset('x', (num_samples, pde_obj.grid_size[1]), dtype=float)
+    h5f_t = dataset.create_dataset('t', (num_samples, pde_obj.grid_size[0]), dtype=float)
+    h5f_dx = dataset.create_dataset('dx', (num_samples,), dtype=float)
+    h5f_dt = dataset.create_dataset('dt', (num_samples,), dtype=float)
 
-    for key in pde:
-        t[key] = torch.linspace(pde[key].tmin, pde[key].tmax, pde[key].grid_size[0]).to(device)
-        x[key] = torch.linspace(0, pde[key].L, pde[key].grid_size[1]).to(device)
-        h5f_u[key] = dataset.create_dataset(key, (num_samples, pde[key].grid_size[0], pde[key].grid_size[1]), dtype=float)
-        h5f[mode][key].attrs['dt'] = pde[key].dt
-        h5f[mode][key].attrs['dx'] = pde[key].dx
-        h5f[mode][key].attrs['nt'] = pde[key].grid_size[0]
-        h5f[mode][key].attrs['nx'] = pde[key].grid_size[1]
-        h5f[mode][key].attrs['tmin'] = pde[key].tmin
-        h5f[mode][key].attrs['tmax'] = pde[key].tmax
-        h5f[mode][key].attrs['x'] = x[key].cpu()
-
-    h5f_alpha['alpha'] = dataset.create_dataset('alpha', (num_samples, ), dtype=float)
-    h5f_beta['beta'] = dataset.create_dataset('beta', (num_samples, ), dtype=float)
-    h5f_beta['gamma'] = dataset.create_dataset('gamma', (num_samples, ), dtype=float)
+    # Physics parameter datasets
+    h5f_alpha = dataset.create_dataset('alpha', (num_samples, ), dtype=float)
+    h5f_beta = dataset.create_dataset('beta', (num_samples, ), dtype=float)
+    h5f_gamma = dataset.create_dataset('gamma', (num_samples, ), dtype=float)
+    
+    # Store initial condition parameters (A, omega, phi, l)
+    N_waves = pde_obj.N  # Number of sine wave components (default: 5)
+    h5f_A = dataset.create_dataset('A', (num_samples, N_waves), dtype=float)
+    h5f_omega = dataset.create_dataset('omega', (num_samples, N_waves), dtype=float)
+    h5f_phi = dataset.create_dataset('phi', (num_samples, N_waves), dtype=float)
+    h5f_l = dataset.create_dataset('l', (num_samples, N_waves), dtype=int)
 
     # torch.random.manual_seed(2)
     for idx in range(num_batches):
 
-        A, omega, phi, l = params(pde[list(pde.keys())[0]], batch_size, device=device)
+        A, omega, phi, l = params(pde_obj, batch_size, device=device)
 
-        # Time dependent force term
-        def force(t):
-            return initial_conditions(A, omega, phi, l, pde[key])(x[key][:, None], t)[:, None]
-
+        # Generate PDE coefficients
         if alpha[0] is not alpha[1]:
             alpha_ = torch.distributions.Uniform(low=alpha[0], high=alpha[1]).sample((1, 1)).to(device)
         else:
@@ -333,34 +355,44 @@ def generate_data_combined_equation(experiment: str,
         else:
             gamma_ = torch.tensor([[gamma[0]]]).to(device)
 
-        sol = {}
-        for key in pde:
-            # Initialize PDE parameters and get initial condition
-            pde[key].alpha = alpha_
-            pde[key].beta = beta_
-            pde[key].gamma = gamma_
-            pde[key].force = force
-            u0 = initial_conditions(A, omega, phi, l, pde[key])(x[key][:, None])
-            # The spatial method is the WENO reconstruction for uux and FD for the rest
-            spatial_method = pde[key].WENO_reconstruction
+        # Initialize PDE parameters and get initial condition (no forcing terms for pure physics)
+        pde_obj.alpha = alpha_
+        pde_obj.beta = beta_
+        pde_obj.gamma = gamma_
+        pde_obj.force = None  # Remove forcing terms for pure physics evolution
+        u0 = initial_conditions(A, omega, phi, l, pde_obj)(x[:, None], t=0)
+        # The spatial method is the WENO reconstruction for uux and FD for the rest
+        spatial_method = pde_obj.WENO_reconstruction
 
-            # Solving full trajectories and runtime measurement
-            torch.cuda.synchronize()
-            t1 = time.time()
-            solver = Solver(RKSolver(Dopri45(), device=device), spatial_method)
-            sol[key] = solver.solve(x0=u0[:, None].to(device), times=t[key][None, :].to(device))
-            torch.cuda.synchronize()
-            t2 = time.time()
-            print(f'{key}: {t2 - t1:.4f}s')
+        # Solving full trajectories and runtime measurement
+        torch.cuda.synchronize()
+        t1 = time.time()
+        solver = Solver(RKSolver(Dopri45(), device=device), spatial_method)
+        sol = solver.solve(x0=u0[:, None].to(device), times=t[None, :].to(device))
+        torch.cuda.synchronize()
+        t2 = time.time()
+        print(f'{key}: {t2 - t1:.4f}s')
 
-        # Save solutions
-        for key in pde:
-            h5f_u[key][idx * batch_size:(idx + 1) * batch_size, :, :] = \
-                sol[key].cpu().reshape(batch_size, pde[key].grid_size[0], -1)
+        # Save solution
+        h5f_u[idx * batch_size:(idx + 1) * batch_size, :, :] = \
+            sol.cpu().reshape(batch_size, pde_obj.grid_size[0], -1)
+        
+        # Save coordinate information (LPSDA structure)
+        h5f_x[idx * batch_size:(idx + 1) * batch_size, :] = x.cpu().numpy()
+        h5f_t[idx * batch_size:(idx + 1) * batch_size, :] = t.cpu().numpy()
+        h5f_dx[idx * batch_size:(idx + 1) * batch_size] = pde_obj.L / pde_obj.grid_size[1]
+        h5f_dt[idx * batch_size:(idx + 1) * batch_size] = (pde_obj.tmax - pde_obj.tmin) / (pde_obj.grid_size[0] - 1)
 
-        h5f_alpha['alpha'][idx * batch_size:(idx + 1) * batch_size] = alpha_.detach().cpu()
-        h5f_beta['beta'][idx * batch_size:(idx + 1) * batch_size] = beta_.detach().cpu()
-        h5f_beta['gamma'][idx * batch_size:(idx + 1) * batch_size] = gamma_.detach().cpu()
+        # Save physics parameters
+        h5f_alpha[idx * batch_size:(idx + 1) * batch_size] = alpha_.detach().cpu()
+        h5f_beta[idx * batch_size:(idx + 1) * batch_size] = beta_.detach().cpu()
+        h5f_gamma[idx * batch_size:(idx + 1) * batch_size] = gamma_.detach().cpu()
+        
+        # Save initial condition parameters
+        h5f_A[idx * batch_size:(idx + 1) * batch_size] = A.detach().cpu().squeeze(1)
+        h5f_omega[idx * batch_size:(idx + 1) * batch_size] = omega.detach().cpu().squeeze(1)
+        h5f_phi[idx * batch_size:(idx + 1) * batch_size] = phi.detach().cpu().squeeze(1)
+        h5f_l[idx * batch_size:(idx + 1) * batch_size] = l.detach().cpu().squeeze(1)
 
         print("Solved indices: {:d} : {:d}".format(idx * batch_size, (idx + 1) * batch_size - 1))
         print("Solved batches: {:d} of {:d}".format(idx + 1, num_batches))
@@ -403,11 +435,20 @@ def combined_equation(experiment: str,
     Returns:
         None
     """
-    # Different temporal and spatial resolutions
-    nt = (250, 250, 250, 250)
-    nx = (200, 100, 50, 40)
-    nt_max = max(nt)
-    nx_max = max(nx)
+    # Parameter validation
+    assert len(alpha) == 2 and alpha[0] >= 0 and alpha[1] >= alpha[0], f"Invalid alpha range: {alpha}"
+    assert len(beta) == 2 and beta[0] >= 0 and beta[1] >= beta[0], f"Invalid beta range: {beta}"  
+    assert len(gamma) == 2 and gamma[0] >= 0 and gamma[1] >= gamma[0], f"Invalid gamma range: {gamma}"
+    assert starting_time >= 0 and end_time > starting_time, f"Invalid time range: [{starting_time}, {end_time}]"
+    
+    # Warn about potential instabilities
+    if alpha[1] > 3.0:
+        print(f"Warning: High alpha values ({alpha[1]}) may cause numerical instability")
+    if gamma[1] > 2.0:
+        print(f"Warning: High gamma values ({gamma[1]}) may require smaller timesteps")
+    # Single resolution to match LPSDA format
+    nt = 250
+    nx = 256
 
     print(f'Generating data')
     dateTimeObj = datetime.now()
@@ -417,17 +458,16 @@ def combined_equation(experiment: str,
         print(f'Writing to log file {logfile}')
         sys.stdout = open(logfile, 'w')
 
-    # Create instances of PDE for each (nt, nx)
+    # Create single PDE instance to match LPSDA format
     pde = {}
-    for nt_, nx_ in zip(nt, nx):
-        pde[f'pde_{nt_}-{nx_}'] = CE(starting_time, end_time, (nt_, nx_), device=device)
+    pde[f'pde_{nt}-{nx}'] = CE(starting_time, end_time, (nt, nx), device=device)
 
     # Check if train, valid and test files already exist and replace if wanted
     replace = True
     files = {("train", replace, num_samples_train),
              ("valid", replace, num_samples_valid),
              ("test", replace, num_samples_test)}
-    check_files(pde, files, experiment=experiment)
+    check_files(pde, files, experiment=experiment, batch_size=batch_size)
 
     for mode, _, num_samples in files:
         generate_data_combined_equation(experiment=experiment,
@@ -471,11 +511,9 @@ def wave_equation(experiment: str,
     if batch_size > 1:
         raise NotImplementedError
 
-    # Different temporal and spatial resolutions
-    nt = (250, 250, 250, 250, 250)
-    nx = (200, 100, 50, 40, 20)
-    nt_max = max(nt)
-    nx_max = max(nx)
+    # Single resolution to match LPSDA format
+    nt = 250
+    nx = 256
 
     print(f'Generating data')
     dateTimeObj = datetime.now()
@@ -485,17 +523,16 @@ def wave_equation(experiment: str,
         print(f'Writing to log file {logfile}')
         sys.stdout = open(logfile, 'w')
 
-    # Create instances of PDE for each resolution (nt, nx)
+    # Create single PDE instance to match LPSDA format
     replace = True
     pde = {}
-    for nt_, nx_ in zip(nt, nx):
-        pde[f'pde_{nt_}-{nx_}'] = WE(tmin=starting_time, tmax=end_time, grid_size=(nt_, nx_), device=device)
+    pde[f'pde_{nt}-{nx}'] = WE(tmin=starting_time, tmax=end_time, grid_size=(nt, nx), device=device)
 
     # Check if train, valid and test files already exist and replace if wanted
     files = {("train", replace, num_samples_train),
              ("valid", replace, num_samples_valid),
              ("test", replace, num_samples_test)}
-    check_files(pde, files, experiment=experiment)
+    check_files(pde, files, experiment=experiment, batch_size=batch_size)
 
     for mode, _, num_samples in files:
         generate_data_wave_equation(experiment=experiment,
@@ -589,6 +626,112 @@ def main(args):
                       batch_size=1,
                       device=args.device)
 
+    # Neural Operator Composition Experiments - Individual Physics
+    elif args.experiment == 'E_HEAT':
+        combined_equation(experiment=args.experiment,
+                          starting_time=0.0,
+                          end_time=4.0,
+                          num_samples_train=args.train_samples,
+                          num_samples_valid=args.valid_samples,
+                          num_samples_test=args.test_samples,
+                          batch_size=args.batch_size,
+                          device=args.device,
+                          alpha=[0., 0.],        # No advection
+                          beta=[0.0, 0.4],       # Pure diffusion/heat
+                          gamma=[0., 0.])        # No dispersion
+
+    elif args.experiment == 'E_EULER':
+        combined_equation(experiment=args.experiment,
+                          starting_time=0.0,
+                          end_time=4.0,
+                          num_samples_train=args.train_samples,
+                          num_samples_valid=args.valid_samples,
+                          num_samples_test=args.test_samples,
+                          batch_size=args.batch_size,
+                          device=args.device,
+                          alpha=[0.0, 1.0],      # Pure advection/Euler -> 3 is too hard for disco
+                          beta=[0., 0.],         # No diffusion
+                          gamma=[0., 0.])        # No dispersion
+
+    elif args.experiment == 'E_EULER_OOD':
+        combined_equation(experiment=args.experiment,
+                          starting_time=0.0,
+                          end_time=4.0,
+                          num_samples_train=args.train_samples,
+                          num_samples_valid=args.valid_samples,
+                          num_samples_test=args.test_samples,
+                          batch_size=args.batch_size,
+                          device=args.device,
+                          alpha=[1.0, 2.0],      # Pure advection/Euler -> 3 is too hard for disco
+                          beta=[0., 0.],         # No diffusion
+                          gamma=[0., 0.])        # No dispersion
+
+    elif args.experiment == 'E_DISP':
+        combined_equation(experiment=args.experiment,
+                          starting_time=0.0,
+                          end_time=4.0,          # Shorter time for dispersive dynamics
+                          num_samples_train=args.train_samples,
+                          num_samples_valid=args.valid_samples,
+                          num_samples_test=args.test_samples,
+                          batch_size=args.batch_size,
+                          device=args.device,
+                          alpha=[0., 0.],        # No advection
+                          beta=[0., 0.],         # No diffusion
+                          gamma=[0.0, 1.0])      # Pure dispersion/KdV
+
+    # Neural Operator Composition Experiments - Combined Physics
+    elif args.experiment == 'E_HE':  # Heat + Euler
+        combined_equation(experiment=args.experiment,
+                          starting_time=0.0,
+                          end_time=4.0,
+                          num_samples_train=args.train_samples,
+                          num_samples_valid=args.valid_samples,
+                          num_samples_test=args.test_samples,
+                          batch_size=args.batch_size,
+                          device=args.device,
+                          alpha=[0.0, 3.0],      # Advection
+                          beta=[0.0, 0.4],       # Diffusion
+                          gamma=[0., 0.])        # No dispersion
+
+    elif args.experiment == 'E_ED':  # Euler + Dispersive
+        combined_equation(experiment=args.experiment,
+                          starting_time=0.0,
+                          end_time=4.0,
+                          num_samples_train=args.train_samples,
+                          num_samples_valid=args.valid_samples,
+                          num_samples_test=args.test_samples,
+                          batch_size=args.batch_size,
+                          device=args.device,
+                          alpha=[0.0, 3.0],      # Advection
+                          beta=[0., 0.],         # No diffusion
+                          gamma=[0.0, 1.0])      # Dispersion
+
+    elif args.experiment == 'E_BG':  # Beta + Gamma (Diffusion + Dispersion) - NEW!
+        combined_equation(experiment=args.experiment,
+                          starting_time=0.0,
+                          end_time=4.0,
+                          num_samples_train=args.train_samples,
+                          num_samples_valid=args.valid_samples,
+                          num_samples_test=args.test_samples,
+                          batch_size=args.batch_size,
+                          device=args.device,
+                          alpha=[0., 0.],        # No advection
+                          beta=[0.0, 0.4],       # Diffusion
+                          gamma=[0.0, 1.0])      # Dispersion
+
+    elif args.experiment == 'E_ALL':  # All three physics
+        combined_equation(experiment=args.experiment,
+                          starting_time=0.0,
+                          end_time=2.0,
+                          num_samples_train=args.train_samples,
+                          num_samples_valid=args.valid_samples,
+                          num_samples_test=args.test_samples,
+                          batch_size=args.batch_size,
+                          device=args.device,
+                          alpha=[0.0, 3.0],      # Advection
+                          beta=[0.0, 0.4],       # Diffusion
+                          gamma=[0.0, 1.0])      # Dispersion
+
     else:
         raise Exception("Wrong experiment")
 
@@ -597,7 +740,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description='Generating PDE data')
     parser.add_argument('--experiment', type=str, default='',
-                        help='Experiment for which data should create for: [E1, E2, E3, WE1, WE2, WE3]')
+                        help='Experiment for which data should create for: [E1, E2, E3, WE1, WE2, WE3, E_HEAT, E_EULER, E_EULER_OOD, E_DISP, E_HE, E_ED, E_BG, E_ALL]')
     parser.add_argument('--device', type=str, default='cpu',
                         help='Used device')
     parser.add_argument('--train_samples', type=int, default=2 ** 5,
@@ -606,7 +749,7 @@ if __name__ == "__main__":
                         help='Samples in the validation dataset')
     parser.add_argument('--test_samples', type=int, default=2 ** 5,
                         help='Samples in the test dataset')
-    parser.add_argument('--batch_size', type=int, default=4,
+    parser.add_argument('--batch_size', type=int, default=64, #16,
                         help='Batch size used for creating training, val, and test dataset')
     parser.add_argument('--wave_speed', type=float, default=2.,
                         help='Wave speed, only meaningful if set for wave equation experiments (WE1, WE2, WE3)')

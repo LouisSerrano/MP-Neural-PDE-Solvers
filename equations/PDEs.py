@@ -71,7 +71,7 @@ class CE(PDE):
         self.tmax = 0.5 if tmax is None else tmax
         # Sine frequencies for initial conditions
         self.lmin = 1
-        self.lmax = 3
+        self.lmax = 5
         # Number of different waves
         self.N = 5
         # Length of the spatial domain / periodicity
